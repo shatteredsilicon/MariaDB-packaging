@@ -66,6 +66,7 @@ BuildRequires: cracklib-devel glibc-devel zlib-devel xz-devel systemd-devel
 BuildRequires: Judy-devel krb5-devel libxml2-devel unixODBC-devel unixODBC
 BuildRequires: openssl-devel pam-devel readline-devel policycoreutils libzstd-devel
 BuildRequires: snappy-devel lz4-devel gnutls-devel gperftools-devel
+BuildRequires: pcre2-devel
 %if 0%{?rhel} != 7
 BuildRequires: llvm lld clang
 %endif
