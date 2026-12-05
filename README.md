@@ -27,9 +27,13 @@ mariadb-packaging/
   when `UPSTREAM_TAG` is empty. Branch-only builds are always build-only and are
   never published, even when `PUSH_TO_SS_MISC` is checked.
 - `UPSTREAM_TAG`: tag in `shatteredsilicon/mariadb-server`, for example
-  `mariadb-10.4.34`. When both branch and tag are supplied, the tag wins. The
-  pipeline extracts `10.4.34` from the tag and updates both `mariadb_version` and
-  `Version` in the working copy of `MariaDB.spec`.
+  `mariadb-10.6.29`. When both branch and tag are supplied, the tag wins. The
+  pipeline extracts the package version from the tag and updates both the
+  `mariadb_version` macro and the `Version` field in the working spec.
+- `PACKAGE_VERSION`: optional explicit RPM version for branch builds. Specify
+  `10.6.29` when building a `10.6` source branch. For 10.4 branches, leaving it
+  empty keeps the prior spec-default behavior. Tag builds infer the version from
+  `UPSTREAM_TAG` and reject a conflicting explicit version.
 - `EPEL`: target release `7`, `8`, `9`, or `10`. The pipeline builds x86_64 only.
 - `BUILD_RELEASE`: positive numeric RPM release, default `4`. Applies to source
   and binary RPMs for both tag and branch builds.
@@ -63,14 +67,58 @@ compiler flags in `MariaDB.spec`.
 prep-mariadb.sh <branch|tag> <upstream-ref> <package-version>
 ```
 
-The script downloads the requested `shatteredsilicon/mariadb-server` archive,
+The script prepares the requested `shatteredsilicon/mariadb-server` source,
 normalizes its top-level directory to the name expected by the spec, and
-fetches the pinned MariaDB Connector/C and wolfSSL source archives.
+includes Connector/C without bundling wolfSSL (system OpenSSL is used).
 
 For a tag build, Jenkins updates the working spec version before running the
-script. For a branch-only build, the repository's current `mariadb_version` is
-kept intentionally so arbitrary development branch names do not become RPM
-versions. The source branch is still printed in the Jenkins build summary.
+script. For a branch build, `PACKAGE_VERSION` selects the RPM version if set;
+otherwise the existing spec default is preserved for 10.4. The selected source
+ref must contain the matching source version for a release build.
+
+**Connector/C:** Both series obtain Connector/C from the
+`shatteredsilicon/mariadb-connector-c` fork. For 10.4, source preparation
+fetches the fork's archive at `libmariadb_commit` (`1d99a97e`) and unpacks
+it into the server source tree. For 10.6, the server's `libmariadb` Git
+submodule is fetched from that fork via a local Git config override, then
+checked out at the server's pinned gitlink. The tracked `.gitmodules` is
+not modified. `MariaDB.spec` defines one `libmariadb_commit` macro, selected
+by the `mariadb_version` series (`35c41cdd` for 10.6). The preparation
+script checks the resolved full commit against the checked-out gitlink.
+The spec version must match the requested package version before preparation.
+When running the preparation script manually, update `mariadb_version` and
+`Version` in the working spec first (Jenkins handles this automatically).
+
+**Storage engines and other submodules:** For 10.4, source preparation retains
+the existing GitHub archive and a separately pinned Connector/C archive.
+The legacy 10.4 path does not populate RocksDB or wsrep-lib
+submodule contents; a build requiring those engines needs separate source
+and RPM-content validation. For 10.6, GitHub archives alone are insufficient:
+the preparation script clones the selected server ref and initializes all
+submodules except `extra/wolfssl/wolfssl` recursively (`libmariadb`, RocksDB,
+wsrep-lib, ColumnStore and libmarias3), then bundles them in Source0.
+No separate pre-download of those storage engines is required.
+The 10.6 `.git` metadata is excluded;
+exact submodule revisions and the intentionally uninitialized wolfSSL
+gitlink are recorded in `PACKAGING-SUBMODULES.txt` inside the source tarball.
+The build requires `WITH_SSL=system`; bundled wolfSSL is not packaged.
+Including source does not mean an engine is enabled or
+shipped in the resulting RPM; verify the CMake configuration and RPM payload.
+
+The 10.6 libmariadb gitlink is currently pinned to
+`35c41cddb3c16e9d80dee55158a59118a8fd831d`
+(`v3.3.19-49-g35c41cdd`, an intermediate 3.3-series revision). This is **not**
+verified as the official Connector/C 3.3.20 release. Do not report it as such;
+if a precise 3.3.20 release is mandatory, obtain and review its immutable
+upstream commit and update the server gitlink and the corresponding spec pin
+before building.
+
+`0001-Allow-building-with-flto-flag.patch` and the EL10 CONNECT libxml2 patch
+remain 10.4-only. MariaDB 10.6 retains its upstream per-file LTO settings
+and already includes the libxml2 const-correctness fix, so it does not
+need either patch.
+The `%check` stage selects distinct focused tests for the two release families;
+these packaging tests do not replace full Debug/ASAN regression qualification.
 
 ## Publishing rules
 

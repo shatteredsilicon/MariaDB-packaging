@@ -6,9 +6,22 @@
 %undefine _debugsource_packages
 %undefine _debuginfo_subpackages
 
-%global libmariadb_commit 1d99a97e
-%global wolfssl_commit 8970ff4
+# Jenkins updates this single default before source preparation and SRPM creation.
 %global mariadb_version 10.4.41
+
+# The spec embedded in the SRPM must select the family without CLI -D macros.
+# Use one Connector/C pin per selected series. For 10.6, this is the short
+# form of the server's full libmariadb gitlink, not a 3.3.20 release tag.
+%if "%{mariadb_version}" >= "10.6" && "%{mariadb_version}" < "10.7"
+%global mariadb_10_6 1
+%else
+%global mariadb_10_6 0
+%endif
+%if 0%{?mariadb_10_6}
+%global libmariadb_commit 35c41cdd
+%else
+%global libmariadb_commit 1d99a97e
+%endif
 
 # -*- rpm-spec -*-
 Summary:        MariaDB: a very fast and robust SQL database server
@@ -29,12 +42,12 @@ Vendor:         MariaDB Foundation
 BuildRoot:      %_topdir/mariadb-%{version}
 
 Source0:  mariadb-server-mariadb-%{mariadb_version}.tar.gz
+%if 0%{?mariadb_10_6} == 0
 Source1:  https://github.com/shatteredsilicon/mariadb-connector-c/archive/%{libmariadb_commit}/mariadb-connector-c-%{libmariadb_commit}.tar.gz
-Source2:  https://github.com/wolfSSL/wolfssl/archive/%{wolfssl_commit}/wolfssl-%{wolfssl_commit}.tar.gz
-
 Patch1: 0001-Allow-building-with-flto-flag.patch
+%endif
 # The CONNECT adapter needs a const-correct libxml2 error API on EL10+.
-%if 0%{?rhel} >= 10
+%if 0%{?mariadb_10_6} == 0 && 0%{?rhel} >= 10
 Patch2: 0002-CONNECT-support-libxml2-2.12-errors.patch
 %endif
 
@@ -50,6 +63,7 @@ BuildRequires: cracklib-devel glibc-devel zlib-devel xz-devel systemd-devel
 BuildRequires: Judy-devel krb5-devel libxml2-devel unixODBC-devel unixODBC
 BuildRequires: openssl-devel pam-devel readline-devel policycoreutils libzstd-devel
 BuildRequires: snappy-devel lz4-devel gnutls-devel gperftools-devel
+BuildRequires: pcre2-devel
 %if 0%{?rhel} != 7
 BuildRequires: llvm lld clang
 %endif
@@ -131,14 +145,15 @@ MariaDB bug reports should be submitted through https://jira.mariadb.org
 # and then restore it in build.
 %prep
 %setup -q -c
+%if 0%{?mariadb_10_6}
+test -f mariadb-server-mariadb-%{mariadb_version}/libmariadb/CMakeLists.txt || exit 1
+%else
 %setup -q -T -D -a 1
 mv -fT mariadb-connector-c-%{libmariadb_commit}* mariadb-server-mariadb-%{mariadb_version}/libmariadb
-%setup -q -T -D -a 2
-mv -fT wolfssl-%{wolfssl_commit}* mariadb-server-mariadb-%{mariadb_version}/extra/wolfssl/wolfssl
-
 %patch -P 1 -p1 -d mariadb-server-mariadb-%{mariadb_version}/
 %if 0%{?rhel} >= 10
 %patch -P 2 -p1 -d mariadb-server-mariadb-%{mariadb_version}/
+%endif
 %endif
 
 %build
@@ -181,7 +196,7 @@ export CPPFLAGS="${CPPFLAGS} -march=x86-64 -mtune=westmere"
 %endif
 %endif
 
-# b8-10.4.42: system OpenSSL is supported on EL7 through EL10.
+# Both supported series use system OpenSSL; verify the cached selection.
 "$CMAKE_BIN"  -DRPM=rh%{suffix:%dist} \
                   -DLZ4_LIBS=%{_libdir}/liblz4.so \
                   -DWITH_INNODB_LZ4=ON \
@@ -205,6 +220,9 @@ export CPPFLAGS="${CPPFLAGS} -march=x86-64 -mtune=westmere"
                   -DWITH_SSL=%{mariadb_ssl_backend} \
                   -DWITH_JEMALLOC=no \
                   -DWITH_WSREP=no \
+%if 0%{?mariadb_10_6}
+                  -DUPDATE_SUBMODULES=OFF \
+%endif
                   -DWITH_UNIT_TESTS=no \
                   -DPLUGIN_TOKUDB=NO \
                   -DPLUGIN_SPIDER=NO \
@@ -233,14 +251,19 @@ make %{?_smp_mflags}
 %check
 cd cpack_rpm_build_dir
 [ -x ./mysql-test/mtr ] || { echo 'ERROR: built MTR runner missing.' >&2; exit 1; }
-# Exercise 10.4.42 TLS changes with a bounded, explicitly selected test set.
-# No --force: fail fast before producing binary RPMs.
+# No --force: a failed focused test must prevent CPack publication.
+%if 0%{?mariadb_10_6}
+echo 'MTR: 10.6 SQL/stored-routine smoke and regressions'
+./mysql-test/mtr --parallel=2 --max-test-fail=1 \
+    main.1st main.grant2 main.sp-bugs2 main.view_grant
+%else
 echo 'SSL MTR: backend=%{mariadb_ssl_backend}, focused TLS regressions'
 ./mysql-test/mtr --parallel=2 --max-test-fail=1 \
     main.ssl_cipher main.ssl_crl main.tls_version main.tls_version1 \
     main.x509_oneline_separators
 echo 'SSL MTR: backend=%{mariadb_ssl_backend}, TLS client smoke'
 ./mysql-test/mtr --ssl --parallel=2 --max-test-fail=1 main.1st
+%endif
 # CPack runs only after MTR succeeds; do not use rpmbuild --nocheck.
 %if 0%{?rhel} == 7
 CPACK_BIN=/usr/bin/cpack3
