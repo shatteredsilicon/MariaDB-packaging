@@ -9,7 +9,8 @@ pipeline {
 
   parameters {
     string(name: 'UPSTREAM_BRANCH', defaultValue: '', description: 'Branch in shatteredsilicon/mariadb-server. Used only when UPSTREAM_TAG is empty, e.g. 10.4.35')
-    string(name: 'UPSTREAM_TAG', defaultValue: '', description: 'Tag in shatteredsilicon/mariadb-server. Takes precedence over UPSTREAM_BRANCH, e.g. mariadb-10.4.34')
+    string(name: 'UPSTREAM_TAG', defaultValue: '', description: 'Tag in shatteredsilicon/mariadb-server. Takes precedence over UPSTREAM_BRANCH, e.g. mariadb-10.6.29')
+    string(name: 'PACKAGE_VERSION', defaultValue: '', description: 'RPM version for branch builds, e.g. 10.6.29. Required for 10.6 branch; tags always determine their own version.')
     choice(name: 'EPEL', choices: ['10', '9', '8', '7'], description: 'Target EL/EPEL release')
     string(name: 'BUILD_RELEASE', defaultValue: '4', description: 'Numeric RPM release for source and binary RPMs (default: 4)')
     booleanParam(name: 'PUSH_TO_SS_MISC', defaultValue: false, description: 'Publish tag builds to SS misc through the package signer. Branch-only builds are never published.')
@@ -52,6 +53,7 @@ pipeline {
 
           String sourceKind = upstreamTag ? 'tag' : 'branch'
           String sourceRef = upstreamTag ?: upstreamBranch
+          String requestedVersion = (params.PACKAGE_VERSION ?: '').trim()
           if (!(sourceRef ==~ /^[A-Za-z0-9._\/-]+$/)) {
             error("The selected upstream ref contains unsupported characters: '${sourceRef}'")
           }
@@ -62,6 +64,13 @@ pipeline {
               error("UPSTREAM_TAG must look like mariadb-10.4.34; got '${upstreamTag}'")
             }
             packageVersion = upstreamTag.replaceFirst(/^mariadb-/, '')
+            if (requestedVersion && requestedVersion != packageVersion) {
+              error('PACKAGE_VERSION must be empty or match UPSTREAM_TAG.')
+            }
+          } else if (requestedVersion) {
+            packageVersion = requestedVersion
+          } else if (upstreamBranch ==~ /^10\.6(?:\..*)?$/) {
+            error('Specify PACKAGE_VERSION for 10.6 branch builds (e.g. 10.6.29).')
           } else {
             packageVersion = sh(
               script: '''
@@ -75,6 +84,10 @@ pipeline {
             if (!(packageVersion ==~ /^[0-9]+(?:\.[0-9]+){2,3}$/)) {
               error("Unable to determine a valid mariadb_version from the spec: '${packageVersion}'")
             }
+          }
+
+          if (!(packageVersion ==~ /^10\.(4|6)\.[0-9]+(?:\.[0-9]+)?$/)) {
+            error("Only MariaDB 10.4 and 10.6 RPM packaging is supported: '${packageVersion}'")
           }
 
           String releasever = (params.EPEL ?: '10').trim()
@@ -160,7 +173,7 @@ pipeline {
       steps {
         script {
           List<String> requiredCommands = [
-            'awk', 'gzip', 'mock', 'python3', 'rpm', 'rpmbuild', 'tar', 'wget'
+            'awk', 'git', 'gzip', 'mock', 'python3', 'rpm', 'rpmbuild', 'tar', 'wget'
           ]
           if (env.PUBLISH_TO_SS_MISC == 'true') {
             requiredCommands.addAll(['base64', 'scp', 'ssh'])
@@ -206,6 +219,31 @@ pipeline {
               }
             ' "$spec" > "$spec.tmp"
             mv "$spec.tmp" "$spec"
+
+            # The SRPM retains its spec; branch builds must update its version
+            # before source preparation and Mock, not just in Jenkins env.
+            if [ "$SOURCE_KIND" = branch ]; then
+              awk -v version="$PACKAGE_VERSION" '
+                $1 == "%global" && $2 == "mariadb_version" {
+                  print "%global mariadb_version " version
+                  count++
+                  next
+                }
+                /^Version:[[:space:]]+[0-9]/ {
+                  print "Version:        " version
+                  versionCount++
+                  next
+                }
+                { print }
+                END {
+                  if (count != 1 || versionCount != 1) {
+                    print "Expected one mariadb_version and Version field in MariaDB.spec" > "/dev/stderr"
+                    exit 1
+                  }
+                }
+              ' "$spec" > "$spec.tmp"
+              mv "$spec.tmp" "$spec"
+            fi
           '''.stripIndent().trim()
         )
       }
