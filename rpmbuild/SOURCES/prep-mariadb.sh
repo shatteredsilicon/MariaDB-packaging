@@ -95,8 +95,6 @@ libmariadb_commit="$(read_connector_pin)" || \
   fail "unable to read the $source_series Connector/C pin from $spec_file"
 [[ "$libmariadb_commit" =~ ^[0-9a-f]{8,40}$ ]] || \
   fail "invalid Connector/C commit pin: $libmariadb_commit"
-wolfssl_commit="$(read_spec_global wolfssl_commit)" || \
-  fail "unable to read wolfssl_commit from $spec_file"
 
 case "$source_kind" in
   branch)
@@ -109,13 +107,11 @@ esac
 
 source_archive="mariadb-server-mariadb-${package_version}.tar.gz"
 connector_archive="mariadb-connector-c-${libmariadb_commit}.tar.gz"
-wolfssl_archive="wolfssl-${wolfssl_commit}.tar.gz"
 
 cd "$script_dir"
 rm -f -- \
   mariadb-server-mariadb-*.tar.gz \
-  mariadb-connector-c-*.tar.gz \
-  wolfssl-*.tar.gz
+  mariadb-connector-c-*.tar.gz
 
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf -- "$tmp_dir"' EXIT
@@ -144,17 +140,25 @@ if [[ "$source_series" == '10.6' ]]; then
   [[ "$actual_server_version" == "$package_version" ]] || \
     fail "server VERSION $actual_server_version does not match RPM $package_version"
 
-  # Initialize all submodules (including storage engines), but fetch
-  # Connector/C from our fork without changing the tracked .gitmodules file.
+  # Populate all server submodules except unused wolfSSL. Keep the list
+  # derived from .gitmodules so new storage-engine dependencies are included.
+  mapfile -t submodule_paths < <(
+    git -C "$source_tree" config -f .gitmodules --get-regexp '^submodule\..*\.path$' |
+      awk '$2 != "extra/wolfssl/wolfssl" { print $2 }'
+  )
+  (( ${#submodule_paths[@]} > 0 )) || fail 'no required submodules found'
+
+  # Fetch Connector/C from our fork without changing tracked .gitmodules.
   connector_fork_url='https://github.com/shatteredsilicon/mariadb-connector-c.git'
   connector_path="$(git -C "$source_tree" config -f .gitmodules \
     --get submodule.libmariadb.path)" || \
     fail 'libmariadb submodule is not declared in .gitmodules'
   [[ "$connector_path" == 'libmariadb' ]] || \
     fail "unexpected libmariadb submodule path: $connector_path"
-  git -C "$source_tree" submodule init
+  git -C "$source_tree" submodule init -- "${submodule_paths[@]}"
   git -C "$source_tree" config submodule.libmariadb.url "$connector_fork_url"
-  git -C "$source_tree" submodule update --init --recursive --jobs 4
+  git -C "$source_tree" submodule update --init --recursive --jobs 4 -- \
+    "${submodule_paths[@]}"
 
   # Resolve the short pin to a full commit, then compare it with the exact
   # server gitlink. An unknown or ambiguous short SHA must fail the build.
@@ -170,8 +174,16 @@ if [[ "$source_series" == '10.6' ]]; then
     printf '# libmariadb source: %s\n' "$connector_fork_url"
     git -C "$source_tree" submodule status --recursive
   } > "$source_tree/PACKAGING-SUBMODULES.txt"
-  if grep -Eq '^[+-U]' "$source_tree/PACKAGING-SUBMODULES.txt"; then
-    fail '10.6 submodules are not checked out at their recorded gitlinks'
+  # An uninitialized wolfSSL gitlink is intentional; all others must match.
+  if ! awk '
+    /^[+-U]/ && !(substr($0, 1, 1) == "-" &&
+                  $2 == "extra/wolfssl/wolfssl") {
+      print "Invalid submodule state: " $0 > "/dev/stderr"
+      bad=1
+    }
+    END { exit bad ? 1 : 0 }
+  ' "$source_tree/PACKAGING-SUBMODULES.txt"; then
+    fail 'required 10.6 submodules are missing or not at their gitlinks'
   fi
   # Never include Git metadata (including nested submodule .git files).
   tar -C "$extract_dir" --exclude='.git' -czf \
@@ -201,9 +213,6 @@ else
   download \
     "https://github.com/shatteredsilicon/mariadb-connector-c/archive/${libmariadb_commit}/${connector_archive}" \
     "$connector_archive"
-  download \
-    "https://github.com/wolfSSL/wolfssl/archive/${wolfssl_commit}/${wolfssl_archive}" \
-    "$wolfssl_archive"
 fi
 
 printf 'Prepared MariaDB sources:\n'
@@ -213,9 +222,8 @@ printf '  RPM version: %s\n' "$package_version"
 printf '  Source0:     %s\n' "$source_archive"
 if [[ "$source_series" == '10.4' ]]; then
   printf '  Source1:     %s\n' "$connector_archive"
-  printf '  Source2:     %s\n' "$wolfssl_archive"
 else
   printf '  libmariadb:  %s (pin %s, from shatteredsilicon fork)\n' \
     "$actual_connector" "$libmariadb_commit"
-  printf '  submodules:  included in Source0\n'
+  printf '  submodules:  required submodules included in Source0 (wolfSSL excluded)\n'
 fi

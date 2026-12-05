@@ -18,10 +18,8 @@
 %global mariadb_10_6 0
 %endif
 %if 0%{?mariadb_10_6}
-%global wolfssl_commit 1d363f3
 %global libmariadb_commit 35c41cdd
 %else
-%global wolfssl_commit 8970ff4
 %global libmariadb_commit 1d99a97e
 %endif
 
@@ -46,7 +44,6 @@ BuildRoot:      %_topdir/mariadb-%{version}
 Source0:  mariadb-server-mariadb-%{mariadb_version}.tar.gz
 %if 0%{?mariadb_10_6} == 0
 Source1:  https://github.com/shatteredsilicon/mariadb-connector-c/archive/%{libmariadb_commit}/mariadb-connector-c-%{libmariadb_commit}.tar.gz
-Source2:  https://github.com/wolfSSL/wolfssl/archive/%{wolfssl_commit}/wolfssl-%{wolfssl_commit}.tar.gz
 Patch1: 0001-Allow-building-with-flto-flag.patch
 %endif
 # The CONNECT adapter needs a const-correct libxml2 error API on EL10+.
@@ -150,12 +147,9 @@ MariaDB bug reports should be submitted through https://jira.mariadb.org
 %setup -q -c
 %if 0%{?mariadb_10_6}
 test -f mariadb-server-mariadb-%{mariadb_version}/libmariadb/CMakeLists.txt || exit 1
-test -f mariadb-server-mariadb-%{mariadb_version}/extra/wolfssl/wolfssl/CMakeLists.txt || exit 1
 %else
 %setup -q -T -D -a 1
 mv -fT mariadb-connector-c-%{libmariadb_commit}* mariadb-server-mariadb-%{mariadb_version}/libmariadb
-%setup -q -T -D -a 2
-mv -fT wolfssl-%{wolfssl_commit}* mariadb-server-mariadb-%{mariadb_version}/extra/wolfssl/wolfssl
 %patch -P 1 -p1 -d mariadb-server-mariadb-%{mariadb_version}/
 %if 0%{?rhel} >= 10
 %patch -P 2 -p1 -d mariadb-server-mariadb-%{mariadb_version}/

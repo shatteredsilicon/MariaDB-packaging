@@ -69,7 +69,7 @@ prep-mariadb.sh <branch|tag> <upstream-ref> <package-version>
 
 The script prepares the requested `shatteredsilicon/mariadb-server` source,
 normalizes its top-level directory to the name expected by the spec, and
-includes the appropriate Connector/C and wolfSSL sources.
+includes Connector/C without bundling wolfSSL (system OpenSSL is used).
 
 For a tag build, Jenkins updates the working spec version before running the
 script. For a branch build, `PACKAGE_VERSION` selects the RPM version if set;
@@ -90,16 +90,19 @@ When running the preparation script manually, update `mariadb_version` and
 `Version` in the working spec first (Jenkins handles this automatically).
 
 **Storage engines and other submodules:** For 10.4, source preparation retains
-the existing GitHub archive and separately pinned Connector/C and wolfSSL
-source archives. The legacy 10.4 path does not populate RocksDB or wsrep-lib
+the existing GitHub archive and a separately pinned Connector/C archive.
+The legacy 10.4 path does not populate RocksDB or wsrep-lib
 submodule contents; a build requiring those engines needs separate source
 and RPM-content validation. For 10.6, GitHub archives alone are insufficient:
-the preparation script clones the selected server ref, initializes all its
-submodules recursively (`libmariadb`, wolfSSL, RocksDB, wsrep-lib, ColumnStore
-and libmarias3), and bundles them in Source0. No separate pre-download of
-those storage engines is required. The 10.6 `.git` metadata is excluded;
-exact submodule revisions are recorded in `PACKAGING-SUBMODULES.txt` inside
-the source tarball. Including source does not mean an engine is enabled or
+the preparation script clones the selected server ref and initializes all
+submodules except `extra/wolfssl/wolfssl` recursively (`libmariadb`, RocksDB,
+wsrep-lib, ColumnStore and libmarias3), then bundles them in Source0.
+No separate pre-download of those storage engines is required.
+The 10.6 `.git` metadata is excluded;
+exact submodule revisions and the intentionally uninitialized wolfSSL
+gitlink are recorded in `PACKAGING-SUBMODULES.txt` inside the source tarball.
+The build requires `WITH_SSL=system`; bundled wolfSSL is not packaged.
+Including source does not mean an engine is enabled or
 shipped in the resulting RPM; verify the CMake configuration and RPM payload.
 
 The 10.6 libmariadb gitlink is currently pinned to
