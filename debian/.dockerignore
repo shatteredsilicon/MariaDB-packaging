@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!scripts/
+!scripts/build-in-container.sh
+!scripts/verify-packages.sh
+!scripts/configure-apt.sh
+!scripts/adapt-legacy.py

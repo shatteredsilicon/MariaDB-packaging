@@ -442,3 +442,32 @@ matching debuginfo for RPMs already installed from those old builds. Do not
 overwrite historical release RPMs with a debug-enabled rebuild under the
 same version/release. Preserve matching binary and debuginfo RPMs together for
 every future release.
+
+## DEB packaging (separate Jenkins job)
+
+The existing RPM pipeline, Mock configs and RPM spec are unchanged. The new
+`Jenkinsfile-deb.build` uses `debian/` and the additive `deb.publishViaSigner`
+shared-library step. See [DEB builder README](debian/README.md).
+
+Create a Pipeline job with script path `Jenkinsfile-deb.build` and the same
+SCM/shared library as the RPM job. Parameters: `UPSTREAM_BRANCH`,
+`UPSTREAM_TAG` (wins), `OS` (Debian11 default, Debian12),
+`PUSH_TO_SS_MISC` (false default, ignored for branch-only builds), `THREAD_TS`.
+
+Reuse the existing Secret text credentials `rpm-package-signer-host`,
+`rpm-package-signer-inbox-target`, `rpm-package-signer-path`, and Slack IDs.
+Create two new Secret text credentials containing absolute config paths on
+the signer (not configuration file contents):
+
+| Credential ID | Example value |
+| --- | --- |
+| `deb-package-signer-mysql-bullseye-config` | `/etc/packagesigner-mysql-bullseye.conf` |
+| `deb-package-signer-mysql-bookworm-config` | `/etc/packagesigner-mysql-bookworm.conf` |
+
+Deploy releasehook's new `packagesigner-deb-batch` alongside `packagesigner`
+before enabling publication. Populate verified SSH known_hosts on both hops.
+Keep the old RPM config unchanged. Start with build-only tests on both OSes,
+then a test repository using separately scoped config credentials, and only
+then point the credentials to production. Never direct legacy DEB signer
+mode to the same new suites. The APT repo needs signed metadata and separate
+`pool/bullseye/` and `pool/bookworm/` paths under the existing series root.
