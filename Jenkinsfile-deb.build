@@ -1,0 +1,143 @@
+/* groovylint-disable LineLength, NestedBlockDepth */
+@Library('shatteredsilicon') _
+
+pipeline {
+  agent { label 'rpm-x86_64' }
+  parameters {
+    string(name: 'UPSTREAM_BRANCH', defaultValue: '', description: 'Branch in shatteredsilicon/mariadb-server; build only')
+    string(name: 'UPSTREAM_TAG', defaultValue: '', description: 'Tag, e.g. mariadb-10.6.29; takes precedence over branch')
+    choice(name: 'OS', choices: ['Debian11', 'Debian12'], description: 'Target Debian release (amd64)')
+    booleanParam(name: 'PUSH_TO_SS_MISC', defaultValue: false, description: 'Publish tag builds only via package signer')
+    string(name: 'THREAD_TS', defaultValue: '', description: 'Slack parent thread timestamp for watcher-triggered notifications')
+  }
+  environment {
+    RPM_PACKAGE_SIGNER_HOST_CREDENTIALS_ID = 'rpm-package-signer-host'
+    RPM_PACKAGE_SIGNER_INBOX_CREDENTIALS_ID = 'rpm-package-signer-inbox-target'
+    RPM_PACKAGE_SIGNER_PATH_CREDENTIALS_ID = 'rpm-package-signer-path'
+    SLACK_WEBHOOK_CREDENTIALS_ID = 'slack-webhook-url'
+    SLACK_BOT_TOKEN_CREDENTIALS_ID = 'slack-bot-token'
+    SLACK_CHANNEL_ID_CREDENTIALS_ID = 'slack-channel-id'
+  }
+  options {
+    buildDiscarder(logRotator(numToKeepStr: '5', artifactNumToKeepStr: '5'))
+    disableConcurrentBuilds()
+    timestamps()
+  }
+  stages {
+    stage('Initialize') {
+      steps {
+        script {
+          ci.prepareWorkspace(clean: ['debian/source', 'debian/dist', 'deb-artifacts', '.deb-publish'], create: ['deb-artifacts'])
+          String branch = (params.UPSTREAM_BRANCH ?: '').trim()
+          String tag = (params.UPSTREAM_TAG ?: '').trim()
+          if (!branch && !tag) { error('Provide UPSTREAM_BRANCH or UPSTREAM_TAG') }
+          if (tag && !(tag ==~ /^mariadb-10\.(4|6)\.[0-9]+$/)) { error('Invalid MariaDB tag (expected mariadb-10.4.x or mariadb-10.6.x)') }
+          if (!tag && !(branch ==~ /^[A-Za-z0-9._\/-]+$/)) { error('Invalid branch characters') }
+          env.SOURCE_KIND = tag ? 'tag' : 'branch'
+          env.SOURCE_REF = tag ? "refs/tags/${tag}" : "refs/heads/${branch}"
+          env.PACKAGE_VERSION = tag ? tag.replaceFirst(/^mariadb-/, '') : ''
+          String os = ci.validateChoice(name: 'OS', value: params.OS, allowed: ['Debian11', 'Debian12'])
+          env.DEB_RELEASE = os == 'Debian11' ? '11' : '12'
+          env.DEB_SUITE = os == 'Debian11' ? 'bullseye' : 'bookworm'
+          env.DEB_SIGNER_CONFIG_ID = "deb-package-signer-mysql-${env.DEB_SUITE}-config"
+          env.PUBLISH_TO_SS_MISC = tag && params.PUSH_TO_SS_MISC == true ? 'true' : 'false'
+          if (!tag && params.PUSH_TO_SS_MISC) { echo 'Branch-only build: publication disabled.' }
+          echo "Source: ${env.SOURCE_REF}; OS: ${os}; publish: ${env.PUBLISH_TO_SS_MISC}"
+        }
+      }
+    }
+    stage('Validate build node') {
+      steps {
+        script {
+          List<String> commands = ['awk', 'base64', 'bash', 'docker', 'flock', 'git', 'make', 'nproc', 'realpath', 'sha256sum', 'tee']
+          if (env.PUBLISH_TO_SS_MISC == 'true') { commands.addAll(['ssh', 'scp']) }
+          ci.validateBuildNode(expectedArchitecture: 'x86_64', requiredCommands: commands, dockerAccess: true)
+        }
+      }
+    }
+    stage('Prepare source') {
+      steps {
+        dir('debian') {
+          sh '''#!/bin/bash
+set -euo pipefail
+EXPECTED_VERSION=$(printenv PACKAGE_VERSION || true)
+make source REF="$SOURCE_REF" EXPECTED_VERSION="$EXPECTED_VERSION"
+'''
+          script {
+            env.PACKAGE_VERSION = sh(script: "sed -n 's/^version=//p' source/source.lock", returnStdout: true).trim()
+          }
+        }
+        echo "Building MariaDB ${env.PACKAGE_VERSION} on ${env.DEB_SUITE} / amd64"
+      }
+    }
+    stage('Build DEBs') {
+      steps {
+        dir('debian') {
+          sh '''#!/bin/bash
+set -euo pipefail
+make "build-debian$DEB_RELEASE" REF="$SOURCE_REF" EXPECTED_VERSION="$PACKAGE_VERSION" JOBS="$(nproc)"
+'''
+        }
+      }
+    }
+    stage('Smoke test and collect') {
+      steps {
+        dir('debian') {
+          sh '''#!/bin/bash
+set -euo pipefail
+make "test-debian$DEB_RELEASE"
+'''
+        }
+        sh '''#!/bin/bash
+set -euo pipefail
+out="debian/dist/debian-$DEB_RELEASE-amd64/latest"
+test -f "$out/BUILD_OK" && test -f "$out/SMOKE_OK"
+(cd "$out" && sha256sum -c SHA256SUMS)
+cp -a "$out/." deb-artifacts/
+cat deb-artifacts/packages.tsv
+ls -lh deb-artifacts/*.deb
+'''
+      }
+    }
+    stage('Publish DEBs to SS misc') {
+      when { expression { env.PUBLISH_TO_SS_MISC == 'true' && env.SOURCE_KIND == 'tag' } }
+      steps {
+        script {
+          deb.publishViaSigner(
+            artifactsDirectory: 'deb-artifacts',
+            hostCredentialsId: env.RPM_PACKAGE_SIGNER_HOST_CREDENTIALS_ID,
+            inboxCredentialsId: env.RPM_PACKAGE_SIGNER_INBOX_CREDENTIALS_ID,
+            signerPathCredentialsId: env.RPM_PACKAGE_SIGNER_PATH_CREDENTIALS_ID,
+            signerConfigCredentialsId: env.DEB_SIGNER_CONFIG_ID,
+            suite: env.DEB_SUITE,
+            version: env.PACKAGE_VERSION
+          )
+        }
+      }
+    }
+  }
+  post {
+    always {
+      script {
+        ci.archiveDiagnostics(directory: 'debian/dist', include: ['**/build.log', '**/smoke-test.log', '**/source.lock', '**/build-control', '**/built-changelog', '**/build-environment.txt', '**/build-dependencies.tsv', '**/builder-image.json', '**/apt-config/**', '**/CMakeCache.txt'], allowEmpty: true, fingerprint: false)
+        archiveArtifacts(artifacts: 'deb-artifacts/**/*', allowEmptyArchive: true, fingerprint: true)
+      }
+    }
+    success {
+      script {
+        String action = env.PUBLISH_TO_SS_MISC == 'true' ? 'Built and published' : 'Built'
+        slackNotify(status: 'success', message: "${action} MariaDB ${env.PACKAGE_VERSION} (${env.SOURCE_REF}) for ${env.DEB_SUITE} / amd64. ${env.BUILD_URL}", pipelineName: 'MariaDB DEB pipeline', threadTs: params.THREAD_TS, webhookCredentialsId: env.SLACK_WEBHOOK_CREDENTIALS_ID, botTokenCredentialsId: env.SLACK_BOT_TOKEN_CREDENTIALS_ID, channelIdCredentialsId: env.SLACK_CHANNEL_ID_CREDENTIALS_ID, returnStdout: false)
+      }
+    }
+    failure {
+      script {
+        slackNotify(status: 'failure', message: "MariaDB DEB build/publish failed for ${env.SOURCE_REF ?: params.UPSTREAM_TAG ?: params.UPSTREAM_BRANCH} / ${params.OS}. ${env.BUILD_URL}", pipelineName: 'MariaDB DEB pipeline', threadTs: params.THREAD_TS, webhookCredentialsId: env.SLACK_WEBHOOK_CREDENTIALS_ID, botTokenCredentialsId: env.SLACK_BOT_TOKEN_CREDENTIALS_ID, channelIdCredentialsId: env.SLACK_CHANNEL_ID_CREDENTIALS_ID, returnStdout: false)
+      }
+    }
+    cleanup {
+      script {
+        ci.cleanup(directories: ['debian/source', 'debian/dist', 'deb-artifacts', '.deb-publish'])
+      }
+    }
+  }
+}
